@@ -835,4 +835,4 @@ To setup an event broker on local host, follow the directions [here](https://nos
 
 ## Acknowledgements
 
-This work was supported by the National Aeronautics and Space Administration (NASA) under grant number 80NSSC24K0575.
+This work was supported by the National Aeronautics and Space Administration (NASA) under grant numbers 80NSSC24K0575 and 80NSSC24K0875.
