@@ -243,6 +243,16 @@ def compute_opportunity(
                 "point_id"
             ].map(id_to_eta)
 
+            # Attach each request's last valid day so that expired requests
+            # can be excluded when selecting an observation
+            id_to_expiration = {
+                request["point"].id: _expiration_day(request.get("simulator_expiration_date"))
+                for request in filtered_requests
+            }
+            observation_results["expiration_date"] = observation_results[
+                "point_id"
+            ].map(id_to_expiration)
+
             logger.info("Computed observation results length is %d", len(observation_results))
 
             return observation_results, reduced_observations, midnight_reduced_observations
@@ -254,9 +264,24 @@ def compute_opportunity(
 # Filter and format the observation results
 
 
+def _expiration_day(value):
+    """
+    Converts a request's expiration date to its last valid day.
+    Returns None if the date is missing or cannot be parsed (treated as no expiration).
+    """
+    ts = pd.to_datetime(value, utc=True, errors="coerce")
+    return None if pd.isna(ts) else ts.date()
+
+
 def filter_and_sort_observations(df, sim_time, incomplete_ids, time_step_constr):
 
     df = df[df["point_id"].isin(incomplete_ids)]
+
+    # Exclude expired requests. A request is valid through its expiration date,
+    # consistent with the appender (expired when expiration date < current date).
+    if "expiration_date" in df.columns:
+        today = sim_time.date()
+        df = df[df["expiration_date"].map(lambda d: d is None or pd.isna(d) or d >= today)]
 
     # Ensure sim_time is timezone-aware and same tz as df
     if df["epoch"].dt.tz is not None and sim_time.tzinfo is None:
