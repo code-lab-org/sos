@@ -27,6 +27,7 @@ This repository contains the codebase for Snow Observing Strategy (SOS) applicat
   - [Cesium Access Token](#cesium-access-token)
   - [Env.js File](#envjs-file)
   - [HTTP Server](#http-server)
+- [Acknowledgements](#acknowledgements)
 
 
 ## Installation
@@ -831,3 +832,7 @@ To setup an event broker on local host, follow the directions [here](https://nos
 3. In your web browser, navigate to http://localhost:7000
 
 4. Finally, click on `cesium_visualization.html`. You should see a Cesium visualization web application running on local host.
+
+## Acknowledgements
+
+This work was supported by the National Aeronautics and Space Administration (NASA) under grant number 80NSSC24K0575.

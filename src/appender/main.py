@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import signal
 import sys
 from datetime import timedelta,datetime
 import geopandas as gpd
@@ -576,7 +577,7 @@ def main():
     # config_rows = [
     #     {'component': 'appender', 'parameter': 'valid_requests', 'value': 0},
     #     {'component': 'appender', 'parameter': 'expired_requests', 'value': 0},
-    #     {'component': 'simulator', 'parameter': 'geometrically_accessible', 'value': 0}        
+    #     {'component': 'simulator', 'parameter': 'geometrically_accessible', 'value': 0}
     # ]
 
     # # Create the DataFrame
@@ -586,8 +587,11 @@ def main():
     OUTPUT_DIRECTORY = "outputs/metrics"
     os.makedirs(OUTPUT_DIRECTORY, exist_ok=True)
 
-    while True:
-        pass
+    # Wait for a signal rather than spinning. A bare `while True: pass` burns a
+    # CPU core for the whole run and cannot be interrupted, so the application
+    # could only ever be killed; signal.pause() returns once the shutdown
+    # handler has run, letting the process exit on its own.
+    signal.pause()
 
 if __name__ == "__main__":
     main()
