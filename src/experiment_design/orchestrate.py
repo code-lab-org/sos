@@ -98,16 +98,19 @@ def main():
         return g.wkt
 
     def add_access_flag(gdf, metrics_df, flag_col):
+        # A request is accessible only if its own simulator_id had an access opportunity
         gdf[flag_col] = gdf["simulator_id"].isin(set(metrics_df["point_id"]))
 
-        remaining = ~gdf[flag_col]
-        metric_polys = set(metrics_df["planner_geometry"].apply(geom_key))
+        # Location fallback no longer needed: master.geojson now holds every request ID,
+        # and matching by location credited requests with another request's access
+        # remaining = ~gdf[flag_col]
+        # metric_polys = set(metrics_df["planner_geometry"].apply(geom_key))
+        #
+        # gdf.loc[remaining, flag_col] = (
+        #     gdf.loc[remaining, "geometry"].apply(geom_key).isin(metric_polys)
+        # )
 
-        gdf.loc[remaining, flag_col] = (
-            gdf.loc[remaining, "geometry"].apply(geom_key).isin(metric_polys)
-        )
-
-        return gdf 
+        return gdf
 
     logger.info("Entering main function")
 
@@ -202,8 +205,27 @@ def main():
 
         if os.path.exists(geojson_path) and os.path.exists(metrics_path) and os.path.exists(metrics_nolatency_path) and os.path.exists(lost_simulation_path):
             logger.info("Entering summary generation for run %s", row['Run'])
+            # with open(geojson_path, encoding="utf-8") as f:
+            #     feats = json.load(f).get("features", [])
+            # Load the full ledger; every request appears once with its final status
             with open(geojson_path, encoding="utf-8") as f:
-                feats = json.load(f).get("features", [])
+                all_feats = json.load(f).get("features", [])
+
+            # Superseded and not collected = withdrawn by the planner; left out of the metrics.
+            # Superseded but Completed counts as completed (Completed takes priority over any status)
+            def is_withdrawn(f):
+                p = f.get("properties", {})
+                return (p.get("simulator_expiration_status") == "superseded"
+                        and p.get("simulator_simulation_status") != "Completed")
+
+            superseded = [f for f in all_feats if is_withdrawn(f)]
+            # Collected from an outdated list before the replacement reached the simulator (latency indicator)
+            superseded_completed = [
+                f for f in all_feats
+                if f.get("properties", {}).get("simulator_expiration_status") == "superseded"
+                and f.get("properties", {}).get("simulator_simulation_status") == "Completed"
+            ]
+            feats = [f for f in all_feats if not is_withdrawn(f)]
             total = len(feats)
             # Sum of all the 'planner_final_eta' values (total) for all features
             eta_sum_total = sum(
@@ -219,7 +241,13 @@ def main():
             )
 
             # Count of expired requests "expiration_status" equal to "Expired"
-            expired = [f for f in feats if f.get("properties", {}).get("simulator_expiration_status") == "expired"]
+            # expired = [f for f in feats if f.get("properties", {}).get("simulator_expiration_status") == "expired"]
+            # Expired only if not collected, so a row is never counted as both completed and expired
+            expired = [
+                f for f in feats
+                if f.get("properties", {}).get("simulator_expiration_status") == "expired"
+                and f.get("properties", {}).get("simulator_simulation_status") != "Completed"
+            ]
             expired_count = len(expired)
             # Sum of planner_final_eta for expired requests
             eta_sum_expired = sum(
@@ -228,10 +256,17 @@ def main():
             )
 
             # Count and fraction of values where 'simulation_simulation_status' is "pending" and not expired
+            # pending = [
+            #     f for f in feats
+            #     if f.get("properties", {}).get("simulator_simulation_status") == "pending"
+            #     and f.get("properties", {}).get("simulator_expiration_status") != "expired"
+            # ]
+            # Pending = not collected and still active at the end of the run
+            # (completed + expired + pending = total)
             pending = [
                 f for f in feats
-                if f.get("properties", {}).get("simulator_simulation_status") == "pending"
-                and f.get("properties", {}).get("simulator_expiration_status") != "expired"
+                if f.get("properties", {}).get("simulator_simulation_status") != "Completed"
+                and f.get("properties", {}).get("simulator_expiration_status") == "active"
             ]
             pending_count = len(pending)
             fraction_pending = pending_count / total if total > 0 else 0
@@ -255,10 +290,19 @@ def main():
             # Add access flag to indicate whether each point in the GeoDataFrame has been accessed according to the metrics DataFrame
             gdf = add_access_flag(gdf, metrics_df, "accessible_with_latency")
             gdf = add_access_flag(gdf, metrics_nolatency_df, "accessible_without_latency")
-    
+
+            # Same rule as feats: withdrawn requests (superseded and not collected) are left out of the metrics.
+            # gdf keeps every row so the merged CSV below holds the full ledger
+            gdf["included_in_metrics"] = ~(
+                (gdf["simulator_expiration_status"] == "superseded")
+                & (gdf["simulator_simulation_status"] != "Completed")
+            )
+
             # Count the number of unique 'point_id' values (calculates whether they are accessible)
-            unique_point_ids = gdf["accessible_with_latency"].sum()
-            unique_point_ids_nolatency = gdf["accessible_without_latency"].sum()
+            # unique_point_ids = gdf["accessible_with_latency"].sum()
+            # unique_point_ids_nolatency = gdf["accessible_without_latency"].sum()
+            unique_point_ids = gdf.loc[gdf["included_in_metrics"], "accessible_with_latency"].sum()
+            unique_point_ids_nolatency = gdf.loc[gdf["included_in_metrics"], "accessible_without_latency"].sum()
             difference_unique_points = unique_point_ids_nolatency - unique_point_ids
             fraction_unique_points = unique_point_ids / total if total > 0 else 0
             fraction_never_accessible = 1 - fraction_unique_points if total > 0 else 0
@@ -271,8 +315,11 @@ def main():
             gdf["time_to_completion_hours"] = gdf["time_to_completion"].dt.total_seconds() / 3600
 
             # Computing aggregate metrics for all requests within the entire simulation run
-            avg_completion_hours = gdf["time_to_completion_hours"].mean()
-            median_completion_hours = gdf["time_to_completion_hours"].median()
+            # avg_completion_hours = gdf["time_to_completion_hours"].mean()
+            # median_completion_hours = gdf["time_to_completion_hours"].median()
+            # Timing metrics use the same rows as the other metrics
+            avg_completion_hours = gdf.loc[gdf["included_in_metrics"], "time_to_completion_hours"].mean()
+            median_completion_hours = gdf.loc[gdf["included_in_metrics"], "time_to_completion_hours"].median()
 
             # Computing Time to first access
             gdf = gdf.rename(columns={"simulator_id": "point_id"})  # Ensure the column names match for merging
@@ -298,8 +345,11 @@ def main():
                 merged_output_path,
             )
 
-            avg_hours = merged_df["time_to_first_access_hours"].mean()
-            median_hours = merged_df["time_to_first_access_hours"].median()
+            # avg_hours = merged_df["time_to_first_access_hours"].mean()
+            # median_hours = merged_df["time_to_first_access_hours"].median()
+            # merged CSV above keeps the full ledger; the summary uses only rows included in the metrics
+            avg_hours = merged_df.loc[merged_df["included_in_metrics"], "time_to_first_access_hours"].mean()
+            median_hours = merged_df.loc[merged_df["included_in_metrics"], "time_to_first_access_hours"].median()
 
             # Lost simulation time metrics
             lost_simulation_df = pd.read_csv(lost_simulation_path)
@@ -335,6 +385,9 @@ def main():
                     writer.writerow(["summary", "avg_time_to_completion_hours", avg_completion_hours])
                     writer.writerow(["summary", "median_time_to_completion_hours", median_completion_hours])
                     writer.writerow(["summary", "avg_hours_lost", avg_hours_lost])
+                    # New: withdrawn requests and collections made from an outdated list
+                    writer.writerow(["summary", "superseded_records", len(superseded)])
+                    writer.writerow(["summary", "superseded_completed_records", len(superseded_completed)])
                 logger.info("Appended summary rows to %s", csv_path)
                 logger.info("Execution completed for run %s. Summary metrics appended to CSV.", row['Run'])
             else:
