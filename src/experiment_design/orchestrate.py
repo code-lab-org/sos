@@ -167,19 +167,41 @@ def main():
             )
             logger.info("Reclaimed ownership of %s", outputs_root)
 
+        # # -------------------------------------------
+        # # DELETE SIMULATOR SUBFOLDERS BEFORE EXECUTION
+        # # -------------------------------------------
+        # simulator_root = os.path.join("outputs", "simulator")
+        # # simulator_root = "outputs"
+        # if os.path.exists(simulator_root):
+        #     for item in os.listdir(simulator_root):
+        #         item_path = os.path.join(simulator_root, item)
+        #         if os.path.isdir(item_path):
+        #             shutil.rmtree(item_path)
+        #             logger.info("Deleted subfolder: %s", item_path)
+        # else:
+        #     logger.warning("Simulator folder not found at %s", simulator_root)
+
         # -------------------------------------------
-        # DELETE SIMULATOR SUBFOLDERS BEFORE EXECUTION
+        # DELETE RUN-SPECIFIC OUTPUTS BEFORE EXECUTION
         # -------------------------------------------
-        simulator_root = os.path.join("outputs", "simulator")
-        # simulator_root = "outputs"
-        if os.path.exists(simulator_root):
-            for item in os.listdir(simulator_root):
-                item_path = os.path.join(simulator_root, item)
-                if os.path.isdir(item_path):
-                    shutil.rmtree(item_path)
-                    logger.info("Deleted subfolder: %s", item_path)
-        else:
-            logger.warning("Simulator folder not found at %s", simulator_root)
+        # Planner outputs are kept: they cache LIS inputs that no design factor changes,
+        # and the budget-dependent files are recomputed each run
+        for folder in ["simulator", "appender", "metrics"]:
+            folder_root = os.path.join("outputs", folder)
+            if os.path.exists(folder_root):
+                for item in os.listdir(folder_root):
+                    item_path = os.path.join(folder_root, item)
+                    if os.path.isdir(item_path):
+                        shutil.rmtree(item_path)
+                    else:
+                        os.remove(item_path)
+                logger.info("Cleared %s", folder_root)
+
+        # The ledger from the previous run must not be read as this run's result
+        master_path = os.path.join("outputs", "master.geojson")
+        if os.path.exists(master_path):
+            os.remove(master_path)
+            logger.info("Deleted %s", master_path)
 
         environment.update_yaml_config(config, row)
         environment.send_execute_command(f"Process data for {row['Run']}")
