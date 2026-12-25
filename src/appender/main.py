@@ -33,7 +33,8 @@ class Environment(Observer):
     def __init__(self, app, set_expiration = False, expiration_time=None, enable_uploads=None):
         self.app = app
         self.counter = 0
-        self.master_components = []
+        # master_gdf_all is now the single request ledger; master_components is no longer used
+        # self.master_components = []
         self.master_gdf_all = gpd.GeoDataFrame()
         self.master_gdf = gpd.GeoDataFrame()
         self.master_output_copy = gpd.GeoDataFrame()
@@ -126,9 +127,14 @@ class Environment(Observer):
             current_sim_time = datetime.fromtimestamp(current_sim_time)
 
         # Build mask: only update rows that are NOT completed and NOT expired
+        # mask = (
+        #     (gdf["simulator_simulation_status"] != "Completed") &
+        #     (gdf["simulator_expiration_status"] != "expired")
+        # )
+        # Only active rows can expire, so superseded rows are never overwritten as expired
         mask = (
             (gdf["simulator_simulation_status"] != "Completed") &
-            (gdf["simulator_expiration_status"] != "expired")
+            (gdf["simulator_expiration_status"] == "active")
         )
 
         # Count of rows in mask before update
@@ -155,8 +161,33 @@ class Environment(Observer):
         logger.info(
             "Expiration status counts after update: %s",
             gdf["simulator_expiration_status"].value_counts(dropna=False).to_dict(),
-        )        
+        )
 
+        return gdf
+
+    # New method: closes active requests at locations the planner has requested again
+    def mark_superseded(self, gdf, new_component):
+        """
+        Marks active requests as superseded when the planner issues a new request
+        for the same location.
+
+        Inputs:
+            gdf (GeoDataFrame): The request ledger (master_gdf_all) before the new batch is added.
+            new_component (GeoDataFrame): The new batch of requests from the planner.
+
+        Returns:
+            GeoDataFrame: The ledger with superseded requests marked.
+        """
+        # Locations requested in the new planner batch
+        new_locations = set(new_component.geometry.to_wkt())
+        # Only active, not completed requests at those locations are superseded
+        mask = (
+            (gdf["simulator_simulation_status"] != "Completed")
+            & (gdf["simulator_expiration_status"] == "active")
+            & (gdf.geometry.to_wkt().isin(new_locations))
+        )
+        gdf.loc[mask, "simulator_expiration_status"] = "superseded"
+        logger.info("Superseded requests: %d", mask.sum())
         return gdf
 
     def reorder_columns(self, gdf):
@@ -298,11 +329,24 @@ class Environment(Observer):
 
         # Process the component GeoDataFrame
         component_gdf = self.process_component(component_gdf)
-        self.master_components.append(component_gdf)
+        # self.master_components.append(component_gdf)
+        # self.counter += len(component_gdf)
+        # self.master_gdf_all = pd.concat(self.master_components, ignore_index=True)
+        # self.master_gdf_all = self.update_expiration(self.master_gdf_all)
+        # Append the new batch directly to the ledger so statuses set earlier are kept
         self.counter += len(component_gdf)
-        self.master_gdf_all = pd.concat(self.master_components, ignore_index=True)
-        self.master_gdf_all = self.update_expiration(self.master_gdf_all)        
-        self.master_gdf = self.remove_duplicates(self.master_gdf_all)           
+        if self.master_gdf_all.empty:
+            # First planner batch: nothing to expire or supersede yet
+            self.master_gdf_all = component_gdf.copy()
+        else:
+            # Order matters: expire first, then supersede, then append the new batch
+            self.master_gdf_all = self.update_expiration(self.master_gdf_all)
+            self.master_gdf_all = self.mark_superseded(self.master_gdf_all, component_gdf)
+            self.master_gdf_all = pd.concat([self.master_gdf_all, component_gdf], ignore_index=True)
+        # self.master_gdf = self.remove_duplicates(self.master_gdf_all)
+        # Statuses now decide what is open, so master_gdf is a copy of the full ledger;
+        # the send filter below drops superseded, expired and completed rows
+        self.master_gdf = self.master_gdf_all.copy()
         self.master_gdf = self.master_gdf.sort_values(by="simulator_id").reset_index(drop=True)       
         self.master_output_copy = self.master_gdf_all.copy()
         date = self.app.simulator.get_time()
@@ -346,12 +390,20 @@ class Environment(Observer):
 
         # logger.info(f"Expiration status column data in master_gdf:{self.master_gdf['simulator_expiration_status'].value_counts(dropna=False).to_dict()}")
  
+        # if self.set_expiration:
+        #     filtered_gdf = self.master_gdf[
+        #         self.master_gdf["simulator_expiration_status"] != "expired"
+        #     ].copy()
+        # else:
+        #     filtered_gdf = self.master_gdf.copy()
+        # Superseded requests are never sent; expired ones are dropped only when expiration is enabled
+        filtered_gdf = self.master_gdf[
+            self.master_gdf["simulator_expiration_status"] != "superseded"
+        ].copy()
         if self.set_expiration:
-            filtered_gdf = self.master_gdf[
-                self.master_gdf["simulator_expiration_status"] != "expired"
-            ].copy()
-        else:
-            filtered_gdf = self.master_gdf.copy()
+            filtered_gdf = filtered_gdf[
+                filtered_gdf["simulator_expiration_status"] != "expired"
+            ]
 
         logger.info("Master gdf data length: %d", len(self.master_gdf))
         logger.info("Filtered gdf based on expiration: %d", len(filtered_gdf))
@@ -421,27 +473,29 @@ class Environment(Observer):
             self.master_gdf_all.reset_index(inplace=True)
             component_gdf.reset_index(inplace=True)
 
-        # The below geodataframe removes the duplicates after update
-        # This was done to capture the exceptional case where a observation
-        # is collected in the meantime between two runs and gets deleted
-        # during duplicate removal
-              
+        # # The below geodataframe removes the duplicates after update
+        # # This was done to capture the exceptional case where a observation
+        # # is collected in the meantime between two runs and gets deleted
+        # # during duplicate removal
+
         master_output_copy = self.master_gdf_all.copy()
         logger.info("Column and data before removing duplicates: %s", master_output_copy.dtypes.to_dict())
-        master_output_copy = self.remove_duplicates(master_output_copy)
+        # master_output_copy = self.remove_duplicates(master_output_copy)
+        # master.geojson now holds the full ledger; each request appears once with its final status
 
         logger.info("Writing updated master_gdf_all to outputs/master.geojson")
 
-        # Saving the updated master_components as list of GeoDataFrames
-        # Geometry here is the planner geometry
-        self.master_components = [
-            gpd.GeoDataFrame(
-                group.sort_values("simulator_id"),  # sort within each group
-                geometry="geometry",
-                crs="EPSG:4326",
-            ).reset_index(drop=True)
-            for _, group in self.master_gdf_all.groupby("planner_time")
-        ]
+        # No rebuild needed: on_planner appends to master_gdf_all directly, which keeps the simulator updates
+        # # Saving the updated master_components as list of GeoDataFrames
+        # # Geometry here is the planner geometry
+        # self.master_components = [
+        #     gpd.GeoDataFrame(
+        #         group.sort_values("simulator_id"),  # sort within each group
+        #         geometry="geometry",
+        #         crs="EPSG:4326",
+        #     ).reset_index(drop=True)
+        #     for _, group in self.master_gdf_all.groupby("planner_time")
+        # ]
 
         # logger.info("Updated master_components with %d groups based on planner_time", len(self.master_components))
         # # Decide what to write
