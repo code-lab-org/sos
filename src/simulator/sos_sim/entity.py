@@ -141,7 +141,7 @@ class Collect_Observations(Entity):
         if t1 > t2:
 
             if self.possible_observations is not None:
-                # logger.info("Self.possible_observations length is %d", len(self.possible_observations))
+                logger.info("Self.possible_observations length is %d", len(self.possible_observations))
 
                 self.observation_collected = filter_and_sort_observations(
                     self.possible_observations,
