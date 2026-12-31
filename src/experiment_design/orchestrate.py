@@ -112,6 +112,27 @@ def main():
 
         return gdf
 
+    # Change (a): an access counts only if the request could still be collected at that time,
+    # i.e. on or before its expiration day and before the scenario ends.
+    # Uses the datewise access files (one row per request per day with that day's first access),
+    # since the aggregated files keep only the earliest access over all days.
+    def add_access_flag_valid(gdf, datewise_df, flag_col, run_end):
+        dw = datewise_df[["point_id", "first_access_time"]].copy()
+        dw["first_access_time"] = pd.to_datetime(dw["first_access_time"], utc=True, errors="coerce")
+        exp = gdf[["simulator_id", "simulator_expiration_date"]].rename(columns={"simulator_id": "point_id"})
+        exp["exp_date"] = pd.to_datetime(exp["simulator_expiration_date"], utc=True, errors="coerce")
+        dw = dw.merge(exp[["point_id", "exp_date"]], on="point_id", how="left")
+        # A missing or unparsable expiration date is treated as no expiration
+        before_expiration = dw["exp_date"].isna() | (dw["first_access_time"].dt.date <= dw["exp_date"].dt.date)
+        before_run_end = dw["first_access_time"] < run_end
+        valid = dw[before_expiration & before_run_end]
+        gdf[flag_col] = gdf["simulator_id"].isin(set(valid["point_id"]))
+        # Earliest valid access per request, used for time to first access
+        first_valid_access = (
+            valid.groupby("point_id", as_index=False)["first_access_time"].min()
+        )
+        return gdf, first_valid_access
+
     logger.info("Entering main function")
 
     # Option 1: Delete the USERNAME variable entirely from the process environment
@@ -224,8 +245,15 @@ def main():
         metrics_nolatency_path = os.path.join(dest_folder, "metrics/geometrically_accessible_aggregated_no_latency.csv") 
         lost_simulation_path = os.path.join(dest_folder, "metrics/lost_simulation_time.csv")
         csv_path = os.path.join(dest_folder, "simulation_config.csv")
+        # Change (a): datewise access files, used to check each access against expiration and run end
+        datewise_path = os.path.join(dest_folder, "metrics/geometrically_accessible_datewise.csv")
+        datewise_nolatency_path = os.path.join(dest_folder, "metrics/geometrically_accessible_datewise_no_latency.csv")
 
-        if os.path.exists(geojson_path) and os.path.exists(metrics_path) and os.path.exists(metrics_nolatency_path) and os.path.exists(lost_simulation_path):
+        # if os.path.exists(geojson_path) and os.path.exists(metrics_path) and os.path.exists(metrics_nolatency_path) and os.path.exists(lost_simulation_path):
+        # Change (a): the datewise files are also required
+        if (os.path.exists(geojson_path) and os.path.exists(metrics_path) and os.path.exists(metrics_nolatency_path)
+                and os.path.exists(lost_simulation_path) and os.path.exists(datewise_path)
+                and os.path.exists(datewise_nolatency_path)):
             logger.info("Entering summary generation for run %s", row['Run'])
             # with open(geojson_path, encoding="utf-8") as f:
             #     feats = json.load(f).get("features", [])
@@ -310,8 +338,22 @@ def main():
             metrics_nolatency_df = pd.read_csv(metrics_nolatency_path)
 
             # Add access flag to indicate whether each point in the GeoDataFrame has been accessed according to the metrics DataFrame
-            gdf = add_access_flag(gdf, metrics_df, "accessible_with_latency")
-            gdf = add_access_flag(gdf, metrics_nolatency_df, "accessible_without_latency")
+            # gdf = add_access_flag(gdf, metrics_df, "accessible_with_latency")
+            # gdf = add_access_flag(gdf, metrics_nolatency_df, "accessible_without_latency")
+
+            # Change (a): count only accesses on or before the expiration day and before the scenario ends
+            with open(config.yaml_file, "r", encoding="utf-8") as yf:
+                run_end = pd.to_datetime(
+                    yaml.safe_load(yf)["execution"]["manager"]["sim_stop_time"], utc=True
+                )
+            datewise_df = pd.read_csv(datewise_path)
+            datewise_nolatency_df = pd.read_csv(datewise_nolatency_path)
+            gdf, first_valid_access = add_access_flag_valid(
+                gdf, datewise_df, "accessible_with_latency", run_end
+            )
+            gdf, _ = add_access_flag_valid(
+                gdf, datewise_nolatency_df, "accessible_without_latency", run_end
+            )
 
             # Same rule as feats: withdrawn requests (superseded and not collected) are left out of the metrics.
             # gdf keeps every row so the merged CSV below holds the full ledger
@@ -347,7 +389,9 @@ def main():
             gdf = gdf.rename(columns={"simulator_id": "point_id"})  # Ensure the column names match for merging
             logger.info(" Columns in both the GeoDataFrame and metrics DataFrame: %s, %s", gdf.columns.tolist(), metrics_df.columns.tolist())
             # Getting the first access time for each point_id from metrics_df(with latency) and merging it with gdf(master.geojson)
-            merged_df = pd.merge(gdf, metrics_df[["point_id", "first_access_time"]], on="point_id", how="left")
+            # merged_df = pd.merge(gdf, metrics_df[["point_id", "first_access_time"]], on="point_id", how="left")
+            # Change (a): earliest access that falls within the request's validity and the run
+            merged_df = pd.merge(gdf, first_valid_access, on="point_id", how="left")
 
             merged_df["planner_time"] = pd.to_datetime(merged_df["planner_time"], utc=True, errors="coerce")
             merged_df["first_access_time"] = pd.to_datetime(merged_df["first_access_time"], utc=True, errors="coerce")
